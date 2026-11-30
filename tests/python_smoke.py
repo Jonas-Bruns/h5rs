@@ -37,6 +37,15 @@ def check_reads(h5rs, file, array_2d, array_3d, *, use_index=False):
     np.testing.assert_array_equal(batch[0], array_2d[0:12, 4:19])
     np.testing.assert_array_equal(batch[1], np.arange(48)[2:21:3])
     np.testing.assert_array_equal(batch[2], array_2d[3:17, 4:19])
+    stepped = (slice(45, 1, -17), slice(1, 31, 13))
+    reverse_3d = (slice(None, None, -19), slice(None, None, -5), slice(None))
+    selections = [(first, stepped), (second, reverse_3d), (first, stepped),
+                  (file["channel_2d"], stepped), (first, (slice(2, 2), slice(None)))]
+    for actual, expected in zip(h5rs.read_many(selections),
+                                [array_2d[stepped], array_3d[reverse_3d], array_2d[stepped],
+                                 array_2d[stepped], array_2d[2:2]], strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(first.read(stepped, dtype="float32"), array_2d[stepped].astype("f4"))
     pairs = cached.read_minmax((slice(0, 12), slice(4, 19)), block=3)
     bins = array_2d[0:12, 4:19].reshape(4, 3, 15)
     np.testing.assert_array_equal(pairs, np.stack((bins.min(axis=1), bins.max(axis=1)), axis=-1))
@@ -65,6 +74,7 @@ def write_fixture(path, array_2d, array_3d):
     with h5py.File(path, "w", userblock_size=128 * 1024) as file:
         file.create_dataset(
             "channel_2d", data=array_2d, chunks=(8, 8), compression="gzip", shuffle=True,
+            fletcher32=True,
         )
         file.create_dataset("channel_3d", data=array_3d, chunks=(8, 4, 6))
         file.create_dataset("distance", data=np.arange(48, dtype=">i8"))
@@ -103,6 +113,25 @@ def main(existing_fixture=None):
                 check_reads(h5rs, h5rs.File.open_s3(url, pool, max_gap_bytes=1024), array_2d, array_3d, use_index=True)
                 async_pool = h5rs.ReadPool(threads=2, concurrent_requests=2, max_s3_gets=8)
                 check_reads(h5rs, h5rs.File.open_s3(url, async_pool), array_2d, array_3d, use_index=True)
+                measured = h5rs.ReadPool(2, 2, max_s3_gets=8, metrics=True)
+                remote = h5rs.File.open_s3(url, measured, preload_chunk_index=True, max_range_chunks=1)
+                ds = remote["channel_2d"]
+                selections = (slice(1, 48, 24), slice(1, 32, 16))
+                start = measured.read_metrics()
+                values = h5rs.read_many([(ds, selections), (remote["channel_2d"], selections)])
+                for result in values:
+                    np.testing.assert_array_equal(result, array_2d[selections])
+                end = measured.read_metrics()
+                assert end[0] - start[0] == 4  # Four sampled chunks, shared by both reads.
+                assert end[1] > start[1] and end[2] > start[2]
+                # Adjacent physical chunks from distinct datasets fit a single span.
+                remote = h5rs.File.open_s3(url, measured, preload_chunk_index=True, max_gap_bytes=65536)
+                a, b = remote["channel_2d"], remote["channel_3d"]
+                start = measured.read_metrics()[0]
+                results = h5rs.read_many([(a, (slice(0, 1),) * 2), (b, (slice(0, 1),) * 3)])
+                np.testing.assert_array_equal(results[0], array_2d[:1, :1])
+                np.testing.assert_array_equal(results[1], array_3d[:1, :1, :1])
+                assert measured.read_metrics()[0] - start == 1
             finally:
                 server.terminate()
     print("Installed h5rs passed local and S3-style reads")

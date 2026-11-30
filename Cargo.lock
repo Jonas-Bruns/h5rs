@@ -206,12 +206,13 @@ dependencies = [
 
 [[package]]
 name = "h5rs"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-lock",
  "cc",
  "flate2",
  "futures-channel",
+ "futures-util",
  "hdf5-metno-sys",
  "http-body-util",
  "hyper",
@@ -230,9 +231,8 @@ dependencies = [
 
 [[package]]
 name = "h5rs-python"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
- "futures-util",
  "h5rs",
  "numpy",
  "pollster",

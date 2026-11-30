@@ -143,30 +143,49 @@ impl Transport {
         }))
     }
 
-    pub(crate) fn read(
+    pub(crate) fn read_each(
         self: &Arc<Self>,
         object: &Arc<Object>,
         ranges: Vec<(u64, usize)>,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        if ranges.is_empty() {
-            return Ok(Vec::new());
+        consume: impl Fn(usize, Vec<u8>) -> Result<(), Error> + Sync,
+    ) -> Result<(), Error> {
+        use rayon::prelude::*;
+        let expected = ranges.len();
+        if expected == 0 {
+            return Ok(());
         }
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        // The planner bounds the combined bytes of all outstanding spans.
+        // Sending an already-budgeted buffer must never block a Tokio worker.
+        let (send, receive) = std::sync::mpsc::channel();
         let transport = Arc::clone(self);
         let object = Arc::clone(object);
-        self.runtime.spawn(async move {
-            let result = transport.read_batch(object, ranges).await;
-            let _ = send.send(result);
+        let task = self.runtime.spawn(async move {
+            if let Err(error) = transport.read_batch(object, ranges, &send).await {
+                let _ = send.send(Err(error));
+            }
         });
-        receive.recv().map_err(|_| Error::WorkerTerminated)?
+        let result: Result<usize, Error> = receive
+            .into_iter()
+            .par_bridge()
+            .map(|message| {
+                let (index, bytes) = message?;
+                consume(index, bytes)?;
+                Ok(1usize)
+            })
+            .try_reduce(|| 0, |a, b| Ok(a + b));
+        task.abort();
+        if result? != expected {
+            return Err(Error::WorkerTerminated);
+        }
+        Ok(())
     }
 
     async fn read_batch(
         self: Arc<Self>,
         object: Arc<Object>,
         ranges: Vec<(u64, usize)>,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        let mut output = vec![Vec::new(); ranges.len()];
+        send: &std::sync::mpsc::Sender<Result<(usize, Vec<u8>), Error>>,
+    ) -> Result<(), Error> {
         let mut pending = ranges.into_iter().enumerate();
         let mut requests = JoinSet::new();
         loop {
@@ -189,10 +208,12 @@ impl Transport {
                 });
             }
             let Some(result) = requests.join_next().await else {
-                return Ok(output);
+                return Ok(());
             };
             let (index, bytes) = result.map_err(|_| Error::WorkerTerminated)??;
-            output[index] = bytes;
+            if send.send(Ok((index, bytes))).is_err() {
+                return Ok(());
+            }
         }
     }
 

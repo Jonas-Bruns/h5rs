@@ -216,6 +216,9 @@ fn s3_ranges_read_hdf5_and_overlap() {
         ("contiguous-fill", std::iter::once(5..35).collect()),
         ("contiguous", vec![1..9, 2..13]),
         ("compact", vec![0..3, 1..3]),
+        ("fletcher-odd", std::iter::once(1..13).collect()),
+        ("fletcher-gzip", vec![1..11, 2..16]),
+        ("fletcher-first", vec![1..11, 2..16]),
     ] {
         let local = H5File::open(fixtures.0.join("reference.h5")).unwrap();
         let expected = local.dataset(name).unwrap().read_region(&ranges).unwrap();
@@ -226,6 +229,7 @@ fn s3_ranges_read_hdf5_and_overlap() {
             .unwrap();
         assert_eq!(actual.bytes, expected.bytes, "{name}");
     }
+    assert_bad_checksum(&first);
     let expected = raw.read_region(&ranges).unwrap().bytes;
     let indexed = first.dataset_with_s3_index("raw").unwrap();
     for _ in 0..2 {
@@ -294,10 +298,7 @@ fn assert_errors(path: &Path, file: &H5File) {
             "{name}"
         );
     }
-    assert!(matches!(
-        file.dataset("fletcher"),
-        Err(Error::UnsupportedFilter(3))
-    ));
+    assert_bad_checksum(file);
     assert!(matches!(
         file.dataset("external"),
         Err(Error::Hdf5("open dataset"))
@@ -363,6 +364,15 @@ fn assert_errors(path: &Path, file: &H5File) {
     assert!(matches!(
         corrupt.dataset("data").unwrap().read_region(&[0..1, 0..1]),
         Err(Error::Deflate(_) | Error::InvalidChunk(_))
+    ));
+}
+
+fn assert_bad_checksum(file: &H5File) {
+    assert!(matches!(
+        file.dataset("fletcher-corrupt")
+            .unwrap()
+            .read_region(&[0..1, 0..1]),
+        Err(Error::InvalidChunk("Fletcher32 checksum mismatch"))
     ));
 }
 

@@ -31,7 +31,7 @@ impl ChunkCache {
         Some(Arc::clone(data))
     }
 
-    pub(crate) fn insert(&mut self, origin: Origin, data: Vec<u8>) {
+    pub(crate) fn insert(&mut self, origin: Origin, data: Arc<Vec<u8>>) {
         if data.capacity() > self.capacity || self.get(origin).is_some() {
             return;
         }
@@ -43,6 +43,6 @@ impl ChunkCache {
         self.clock += 1;
         self.used += data.capacity();
         self.order.insert(self.clock, origin);
-        self.entries.insert(origin, (self.clock, Arc::new(data)));
+        self.entries.insert(origin, (self.clock, data));
     }
 }

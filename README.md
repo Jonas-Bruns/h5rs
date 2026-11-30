@@ -122,7 +122,7 @@ S3 reader keeps checking the object's ETag on data reads.
 | Layout | Numeric 1D, 2D and 3D datasets. Chunked with default chunk options, contiguous in the HDF5 file, and compact. |
 | Selections | One half-open range per axis. Strided reads accept positive or negative steps. Empty selections preserve their shape. |
 | Types | Signed and unsigned 8-, 16-, 32- and 64-bit integers, plus IEEE float32 and float64, with little- and big-endian encodings. |
-| Filters | No filters, Shuffle, Deflate (HDF5 gzip), or Shuffle followed by Deflate. Decoding honors each chunk's filter mask. |
+| Filters | Shuffle, Deflate (HDF5 gzip), and Fletcher32. Shuffle can precede Deflate, and Fletcher32 can be combined with either or both. Decoding honors each chunk's filter mask and checks Fletcher32 trailers. |
 | Missing chunks | Default and user-defined fill values with allocation or if-set fill timing. |
 | Unsupported layouts and types | Contiguous, compact, virtual, compound, string and variable-length datasets return errors. External links are rejected. |
 
@@ -149,7 +149,7 @@ cargo test --locked --all-features -- --include-ignored
 ```
 
 The test generates small fixtures and compares output shape, datatype,
-byte order and every byte against h5py across 94 selections. It also checks
+byte order and every byte against h5py across 98 selections. It also checks
 concurrent requests, corrupt chunks, truncated files and unsupported features.
 
 ## Python
@@ -250,8 +250,13 @@ cached handle share its entries. Reuse the handle to get cache hits. Range
 grouping limits `max_range_chunks`, `max_range_bytes` and `max_gap_bytes`
 allow extra bytes to be traded for fewer requests. Gaps default to zero.
 
-Steps, reverse slices and min/max operate on the bounding region. They
-reduce the returned array size. Min/max appends an axis of length two for
+Chunked step and reverse slices enumerate only chunks containing selected samples
+and write into the packed result. Contiguous and compact strided reads use the
+bounding region. Grouped S3 reads decode completed ranges as they arrive.
+Within `read_many`, chunked selections using the same open remote file can
+share range GETs. Overlapping selections using the same dataset path also
+share decoding within each bounded planning window. Results retain input order.
+Min/max uses all values in the bounding region and appends an axis of length two for
 the minimum and maximum of each bin, including the final partial bin.
 `dataset.read(selection, dtype="float32")` requests a float32 result.
 
@@ -281,6 +286,32 @@ python benches/viewer_s3.py target/viewer-s3.json --frames 12 --delay-ms 3
 ```
 
 The GitHub and PyPI release procedure is in `RELEASE.md` in the repository.
+
+### Tune S3 range reads
+
+`python benches/s3_ranges.py results.json --frames 20` measures per-viewer p50
+and p95 time until all five independent reads finish. The sweep covers 1, 2
+and 4 MiB ranges and 8, 16 and 32 concurrent GETs with one or three viewers.
+The benchmark records completed chunk ranges, payload bytes and cumulative filter
+worker time via `ReadPool(..., metrics=True)` and `pool.read_metrics()`. Worker
+time sums concurrent work. The local fixture also counts server-side GETs. For a real endpoint,
+pass `--config workload.json` and supply the object URLs in environment variables.
+For example, the following configuration describes the generated fixture layout.
+Replace the dataset names, bounds and distance length for your files. Each pair
+in a channel tail specifies a half-open sensor slice. An empty list selects the
+entire axis. The first axis is the distance axis.
+
+```json
+{
+  "url_env": ["INSPECTION_A_URL", "INSPECTION_B_URL"],
+  "rows": 16384, "tile_rows": 1024,
+  "channels": [
+    [0, "a", [[0, 2560]]], [0, "b", [[0, 2560]]],
+    [0, "c", [[], [0, 40]]], [0, "d", [[], [0, 40]]],
+    [1, "e", [[], [0, 40]]]
+  ]
+}
+```
 
 ## Python benchmark for the 50 GB distance axis
 
@@ -357,8 +388,10 @@ cargo bench --locked --features simd-deflate --bench read_tiles -- tiles.h5
 The benchmark outputs one JSON record per combination of decoder, compression
 pipeline, tile size and worker count. It measures warmed local reads by one
 client on synthetic 4096 × 4096 numerical datasets with 256 × 256 chunks.
-The default Deflate backend is miniz_oxide. The `simd-deflate` feature selects
-zlib-rs with runtime CPU feature detection for a direct comparison.
+The default Rust Deflate backend is miniz_oxide. The `simd-deflate` feature
+selects zlib-rs with runtime CPU feature detection. Python wheels enable this
+feature. On x86-64, Shuffle decoding interleaves 2-, 4- and 8-byte elements
+with SSE2. Other architectures and partial vector groups use scalar code.
 
 One Windows x64 run on an AMD Ryzen 7 9800X3D used 256 warmed requests per
 combination, Rust 1.95.0, bundled HDF5 2.2.0 and gzip level 4. These were the

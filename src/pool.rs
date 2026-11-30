@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use async_lock::Semaphore;
 use futures_channel::oneshot;
@@ -12,9 +14,17 @@ pub struct ReadPool(Arc<Inner>);
 
 struct Inner {
     workers: ThreadPool,
+    metrics: OnceLock<Counters>,
     permits: Arc<Semaphore>,
     #[cfg(feature = "s3-async-io")]
     transport: Option<Arc<crate::s3_async::Transport>>,
+}
+
+#[derive(Default)]
+struct Counters {
+    ranges: AtomicU64,
+    bytes: AtomicU64,
+    decode_ns: AtomicU64,
 }
 
 impl ReadPool {
@@ -30,6 +40,7 @@ impl ReadPool {
             .build()?;
         Ok(Self(Arc::new(Inner {
             workers,
+            metrics: OnceLock::new(),
             permits: Arc::new(Semaphore::new(concurrent_requests)),
             #[cfg(feature = "s3-async-io")]
             transport: None,
@@ -70,6 +81,41 @@ impl ReadPool {
         let pool = Self::new(threads, threads)?;
         let _ = POOL.set(pool.clone());
         Ok(pool)
+    }
+
+    /// Enable aggregate measurements across all handles sharing this pool.
+    pub fn enable_metrics(&self) {
+        self.0.metrics.get_or_init(Counters::default);
+    }
+
+    /// Completed remote chunk ranges, payload bytes and cumulative filter nanoseconds.
+    pub fn metrics(&self) -> (u64, u64, u64) {
+        self.0.metrics.get().map_or((0, 0, 0), |m| {
+            (
+                m.ranges.load(Ordering::Relaxed),
+                m.bytes.load(Ordering::Relaxed),
+                m.decode_ns.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn record_range(&self, len: usize) {
+        if let Some(m) = self.0.metrics.get() {
+            m.ranges.fetch_add(1, Ordering::Relaxed);
+            m.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn timed_decode<T>(&self, decode: impl FnOnce() -> T) -> T {
+        let Some(m) = self.0.metrics.get() else {
+            return decode();
+        };
+        let start = Instant::now();
+        let data = decode();
+        m.decode_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        data
     }
 
     pub(crate) fn threads(&self) -> usize {

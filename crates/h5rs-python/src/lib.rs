@@ -59,17 +59,27 @@ struct PythonPool(ReadPool);
 #[pymethods]
 impl PythonPool {
     #[new]
-    #[pyo3(signature = (threads, concurrent_requests, *, max_s3_gets=None))]
+    #[pyo3(signature = (threads, concurrent_requests, *, max_s3_gets=None, metrics=false))]
     fn new(
         threads: usize,
         concurrent_requests: usize,
         max_s3_gets: Option<usize>,
+        metrics: bool,
     ) -> PyResult<Self> {
         let pool = match max_s3_gets {
             Some(limit) => ReadPool::with_s3_io(threads, concurrent_requests, limit),
             None => ReadPool::new(threads, concurrent_requests),
         };
-        pool.map(Self).map_err(python_error)
+        let pool = pool.map_err(python_error)?;
+        if metrics {
+            pool.enable_metrics();
+        }
+        Ok(Self(pool))
+    }
+
+    /// Completed chunk ranges, payload bytes and cumulative filter nanoseconds.
+    fn read_metrics(&self) -> (u64, u64, u64) {
+        self.0.metrics()
     }
 }
 
@@ -303,18 +313,15 @@ fn read_many<'py>(
         .map(|(dataset, selection)| {
             let dataset = dataset.borrow(py).0.clone();
             let parsed = parse_selection(selection.bind(py), &dataset.metadata().shape)?;
-            Ok((dataset, parsed))
+            Ok((dataset, parsed.0, parsed.1))
         })
         .collect::<PyResult<Vec<_>>>()?;
-    let results = py.detach(|| {
-        // Await each pool's admission permit without blocking a Rayon worker.
-        pollster::block_on(futures_util::future::join_all(requests.iter().map(
-            |(dataset, (ranges, steps))| dataset.read_strided_async(ranges, steps),
-        )))
-    });
+    let results = py
+        .detach(|| pollster::block_on(h5rs_core::read_many(requests)))
+        .map_err(python_error)?;
     results
         .into_iter()
-        .map(|result| numpy_region(py, result.map_err(python_error)?))
+        .map(|region| numpy_region(py, region))
         .collect()
 }
 

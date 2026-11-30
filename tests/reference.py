@@ -40,7 +40,25 @@ def make_fixtures(root):
             )
         file["soft"] = h5py.SoftLink("/raw")
         file["external"] = h5py.ExternalLink("external.h5", "/raw")
-        file.create_dataset("fletcher", data=grid, chunks=(4, 6), fletcher32=True)
+        file.create_dataset("fletcher", data=grid, chunks=grid.shape, fletcher32=True)
+        file.create_dataset("fletcher-odd", data=np.arange(13, dtype="u1"), chunks=(5,), fletcher32=True)
+        file.create_dataset("fletcher-gzip", data=grid, chunks=(4, 6), shuffle=True,
+                            compression="gzip", fletcher32=True)
+        properties = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        properties.set_chunk((4, 6))
+        properties.set_fletcher32()
+        properties.set_shuffle()
+        properties.set_deflate(1)
+        typed = grid.astype(">i8")
+        ordered = h5py.h5d.create(file.id, b"fletcher-first", h5py.h5t.py_create(typed.dtype),
+                                  h5py.h5s.create_simple(grid.shape), dcpl=properties)
+        ordered.write(h5py.h5s.ALL, h5py.h5s.ALL, typed)
+        ordered.close()
+        corrupt_checksum = file.create_dataset("fletcher-corrupt", data=grid, chunks=(4, 6),
+                                               compression="gzip", fletcher32=True)
+        file.flush()
+        chunk = corrupt_checksum.id.get_chunk_info_by_coord((0, 0))
+        bad_checksum_offset = chunk.byte_offset + chunk.size - 1
         file.create_dataset("text", shape=(2, 3), dtype="S4", chunks=(2, 3))
         file.create_dataset("contiguous", data=grid)
         file.create_dataset("distance", data=np.arange(300, dtype=">f8"))
@@ -60,6 +78,12 @@ def make_fixtures(root):
         high = file.create_dataset("high", shape=(2**40, 2), dtype="u1", chunks=(2, 2))
         high[-2:, :] = [[7, 8], [9, 10]]
         file.create_dataset("never", shape=(4, 4), dtype="u1", chunks=(2, 2), fill_time="never")
+
+    with path.open("r+b") as stream:
+        stream.seek(bad_checksum_offset)
+        byte = stream.read(1)
+        stream.seek(bad_checksum_offset)
+        stream.write(bytes([byte[0] ^ 1]))
 
     with h5py.File(root / "external.h5", "w") as external:
         external.create_dataset("raw", data=grid + 1, chunks=(4, 6))
@@ -124,6 +148,9 @@ def write_oracle(root):
                 if name.startswith("type-"):
                     record(file, name, [(1, 7), (2, 9)])
             record(file, "raw3d", [(1, 7), (2, 10), (1, 8)])
+            for name in ("fletcher", "fletcher-gzip", "fletcher-first"):
+                record(file, name, [(1, 11), (2, 16)])
+            record(file, "fletcher-odd", [(1, 13)])
             record(file, "empty", [(0, 0), (0, 7)])
             record(file, "high", [(2**40 - 3, 2**40), (0, 2)])
             record(file, "distance", [(7, 291)])

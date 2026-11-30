@@ -3,6 +3,8 @@
 //! Dataset handles can be shared between threads. Data I/O and filter decoding
 //! run on a bounded worker pool outside the process-wide HDF5 metadata lock.
 
+mod batch;
+pub use batch::read_many;
 mod cache;
 mod error;
 mod filters;
@@ -17,6 +19,7 @@ mod s3_async;
 #[cfg(feature = "s3")]
 mod s3_client;
 mod transform;
+mod unshuffle;
 
 use std::borrow::Cow;
 use std::ffi::CString;
@@ -89,6 +92,7 @@ impl DType {
 pub enum Filter {
     Shuffle,
     Deflate { level: u32 },
+    Fletcher32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,6 +255,8 @@ impl H5File {
             check_limit(chunk.len, self.0.limits.max_chunk_bytes, "decoded chunk")?;
         }
         let dataset = Dataset {
+            #[cfg(feature = "s3")]
+            name: Arc::from(name.to_str().expect("name was supplied as str")),
             handle: Arc::new(handle),
             file: self.clone(),
             metadata: Arc::new(metadata),
@@ -298,6 +304,8 @@ impl H5File {
 /// between threads.
 #[derive(Clone)]
 pub struct Dataset {
+    #[cfg(feature = "s3")]
+    name: Arc<str>,
     handle: Arc<metadata::Dataset>,
     file: H5File,
     metadata: Arc<DatasetMetadata>,
@@ -322,7 +330,7 @@ impl Dataset {
 
     fn cache_chunk(&self, origin: [u64; 3], data: Vec<u8>) {
         if let Some(cache) = &self.cache {
-            cache.lock().insert(origin, data);
+            cache.lock().insert(origin, Arc::new(data));
         }
     }
 
@@ -337,7 +345,7 @@ impl Dataset {
     }
 
     /// Read a packed strided region. Negative steps traverse the corresponding
-    /// half-open range from its last element. The bounding region is read first.
+    /// half-open range from its last element. Chunked storage skips chunks without selected samples.
     pub fn read_strided(&self, ranges: &[Range<u64>], steps: &[isize]) -> Result<Region, Error> {
         self.read_transformed(ranges, steps, false)
     }
@@ -354,7 +362,7 @@ impl Dataset {
         self.file
             .0
             .pool
-            .submit(move || transform::stride(dataset.read_owned(selection)?, &steps))
+            .submit(move || dataset.read_steps(selection, &steps))
             .await
     }
 
@@ -371,7 +379,7 @@ impl Dataset {
     ) -> Result<Region, Error> {
         let selection = self.strided_selection(ranges, steps)?;
         self.file.0.pool.run(|| {
-            let region = transform::stride(self.read_owned(selection)?, steps)?;
+            let region = self.read_steps(selection, steps)?;
             if !cast
                 || region.dtype
                     == (DType {
@@ -395,7 +403,31 @@ impl Dataset {
         if ranges.len() != steps.len() || steps.contains(&0) {
             return Err(Error::InvalidTransform);
         }
-        self.selection(ranges)
+        if matches!(self.handle.storage, metadata::Storage::Chunked) {
+            let selection = Selection::strided(
+                ranges,
+                &self.metadata.shape,
+                self.metadata.dtype.size(),
+                steps,
+            )?;
+            check_limit(
+                selection.output.len,
+                self.file.0.limits.max_output_bytes,
+                "output",
+            )?;
+            Ok(selection)
+        } else {
+            self.selection(ranges)
+        }
+    }
+
+    fn read_steps(&self, selection: Selection, steps: &[isize]) -> Result<Region, Error> {
+        let region = self.read_owned(selection)?;
+        if matches!(self.handle.storage, metadata::Storage::Chunked) {
+            Ok(region)
+        } else {
+            transform::stride(region, steps)
+        }
     }
 
     /// Reduce fixed-size bins along one axis. The last output axis contains
@@ -624,6 +656,16 @@ impl Dataset {
             _ => threads,
         };
         let unfiltered = self.metadata.filters.is_empty();
+        let intermediate_size = if self
+            .metadata
+            .filters
+            .split_last()
+            .is_some_and(|(_, preceding)| preceding.contains(&Filter::Fletcher32))
+        {
+            self.chunk.len.saturating_add(filters::FLETCHER32_BYTES)
+        } else {
+            self.chunk.len
+        };
         let span_limits = match &file.raw {
             RawFile::Local(_) if unfiltered => Some(SpanLimits {
                 chunks: 4,
@@ -685,11 +727,11 @@ impl Dataset {
                 }
                 size
             } else if span_limits.is_some() {
-                size.saturating_add(self.chunk.len.saturating_mul(2))
+                size.saturating_add(intermediate_size.saturating_mul(2))
                     .saturating_add(1)
             } else {
-                size.max(self.chunk.len)
-                    .saturating_add(self.chunk.len)
+                size.max(intermediate_size)
+                    .saturating_add(intermediate_size)
                     .saturating_add(1)
             };
             let reserve = if location.is_some() {
@@ -779,7 +821,7 @@ impl Dataset {
         &self,
         batch: &mut [ChunkJob],
         limits: SpanLimits,
-        mut copy: impl FnMut(&ChunkJob, Option<&[u8]>),
+        mut copy: impl FnMut(&ChunkJob, Option<&[u8]>) + Send,
     ) -> Result<(), Error> {
         batch.sort_unstable_by_key(|job| job.location.map(|location| location.offset));
         let (missing, allocated) =
@@ -788,74 +830,48 @@ impl Dataset {
             copy(job, None);
         }
         let spans = read_spans(allocated, limits);
-        let load = |span: &ReadSpan<'_>| {
-            let mut bytes = error::zeroed(span.len)?;
-            self.file.0.raw.read_exact_at(&mut bytes, span.offset)?;
-            Ok(bytes)
-        };
-        let load_all = || {
-            #[cfg(feature = "s3-async-io")]
-            if let (RawFile::Remote(object), Some(transport)) =
-                (&self.file.0.raw, self.file.0.pool.s3_transport())
-            {
-                let ranges = spans.iter().map(|span| (span.offset, span.len)).collect();
-                let buffers = transport.read(object, ranges)?;
-                return Ok::<_, Error>(spans.iter().zip(buffers).collect::<Vec<_>>());
-            }
-            spans
-                .par_iter()
-                .map(|span| load(span).map(|bytes| (span, bytes)))
-                .collect::<Result<Vec<_>, Error>>()
-        };
-        if !self.metadata.filters.is_empty() {
-            let buffers = load_all()?;
-            let decoded = buffers
-                .par_iter()
-                .flat_map(|(span, bytes)| {
-                    span.jobs
-                        .par_iter()
-                        .map(move |job| (job, span.chunk_bytes(job, bytes)))
-                })
-                .map(|(job, bytes)| {
-                    self.decode_chunk(job, Cow::Borrowed(bytes))
-                        .map(|data| (job, data))
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            for (job, data) in decoded {
-                copy(job, Some(&data));
+        let copy = parking_lot::Mutex::new(copy);
+        self.visit_spans(&spans, |span, bytes| {
+            let process = |job: &ChunkJob| {
+                let data = self.decode_chunk(job, Cow::Borrowed(span.chunk_bytes(job, &bytes)))?;
+                copy.lock()(job, Some(&data));
                 if self.cache.is_some() {
                     self.cache_chunk(job.origin, data.into_owned());
                 }
+                Ok(())
+            };
+            if self.metadata.filters.is_empty() {
+                span.jobs.iter().try_for_each(process)
+            } else {
+                span.jobs.par_iter().try_for_each(process)
             }
-            return Ok(());
-        }
-        let mut copy_span = |span: &ReadSpan<'_>, bytes: &[u8]| {
-            for job in span.jobs {
-                let data = span.chunk_bytes(job, bytes);
-                copy(job, Some(data));
-                if self.cache.is_some() {
-                    self.cache_chunk(job.origin, data.to_vec());
-                }
+        })
+    }
+
+    fn visit_spans(
+        &self,
+        spans: &[ReadSpan<'_>],
+        consume: impl Fn(&ReadSpan<'_>, Vec<u8>) -> Result<(), Error> + Sync,
+    ) -> Result<(), Error> {
+        let completed = |span: &ReadSpan<'_>, bytes: Vec<u8>| {
+            #[cfg(feature = "s3")]
+            if matches!(self.file.0.raw, RawFile::Remote(_)) {
+                self.file.0.pool.record_range(bytes.len());
             }
+            consume(span, bytes)
         };
         #[cfg(feature = "s3-async-io")]
-        if let (RawFile::Remote(_), Some(_)) = (&self.file.0.raw, self.file.0.pool.s3_transport()) {
-            for (span, bytes) in load_all()? {
-                copy_span(span, &bytes);
-            }
-            return Ok(());
+        if let (RawFile::Remote(object), Some(transport)) =
+            (&self.file.0.raw, self.file.0.pool.s3_transport())
+        {
+            let ranges = spans.iter().map(|span| (span.offset, span.len)).collect();
+            return transport.read_each(object, ranges, |i, bytes| completed(&spans[i], bytes));
         }
-        match spans.as_slice() {
-            [] => {}
-            [span] => copy_span(span, &load(span)?),
-            _ => {
-                let buffers = load_all()?;
-                for (span, bytes) in buffers {
-                    copy_span(span, &bytes);
-                }
-            }
-        }
-        Ok(())
+        spans.par_iter().try_for_each(|span| {
+            let mut bytes = error::zeroed(span.len)?;
+            self.file.0.raw.read_exact_at(&mut bytes, span.offset)?;
+            completed(span, bytes)
+        })
     }
 
     fn load_chunk(&self, job: &ChunkJob) -> Result<Option<Vec<u8>>, Error> {
@@ -864,6 +880,10 @@ impl Dataset {
         };
         let mut data = error::zeroed(job.size)?;
         self.file.0.raw.read_exact_at(&mut data, location.offset)?;
+        #[cfg(feature = "s3")]
+        if matches!(self.file.0.raw, RawFile::Remote(_)) {
+            self.file.0.pool.record_range(data.len());
+        }
         self.decode_chunk(job, Cow::Owned(data))
             .map(|data| Some(data.into_owned()))
     }
@@ -873,16 +893,24 @@ impl Dataset {
         job: &ChunkJob,
         data: Cow<'a, [u8]>,
     ) -> Result<Cow<'a, [u8]>, Error> {
-        filters::decode(
-            data,
-            job.location.expect("allocated jobs only").filter_mask,
-            &self.metadata.filters,
-            self.chunk.len,
-            self.metadata.dtype.size(),
-        )
+        let decode = || {
+            filters::decode(
+                data,
+                job.location.expect("allocated jobs only").filter_mask,
+                &self.metadata.filters,
+                self.chunk.len,
+                self.metadata.dtype.size(),
+            )
+        };
+        if self.metadata.filters.is_empty() {
+            decode()
+        } else {
+            self.file.0.pool.timed_decode(decode)
+        }
     }
 }
 
+#[derive(Clone, Copy)]
 struct ChunkJob {
     origin: [u64; 3],
     location: Option<ChunkLocation>,
@@ -897,6 +925,8 @@ struct SpanLimits {
 }
 
 struct ReadSpan<'a> {
+    #[cfg(feature = "s3")]
+    first: usize,
     jobs: &'a [ChunkJob],
     offset: u64,
     len: usize,
@@ -928,6 +958,8 @@ fn read_spans(jobs: &[ChunkJob], limits: SpanLimits) -> Vec<ReadSpan<'_>> {
                 }))
         {
             spans.push(ReadSpan {
+                #[cfg(feature = "s3")]
+                first: start,
                 jobs: &jobs[start..index],
                 offset,
                 len,
@@ -947,6 +979,8 @@ fn read_spans(jobs: &[ChunkJob], limits: SpanLimits) -> Vec<ReadSpan<'_>> {
     }
     if len > 0 {
         spans.push(ReadSpan {
+            #[cfg(feature = "s3")]
+            first: start,
             jobs: &jobs[start..],
             offset,
             len,

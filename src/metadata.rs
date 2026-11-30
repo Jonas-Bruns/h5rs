@@ -16,7 +16,7 @@ use hdf5_metno_sys::h5s::{
 };
 use hdf5_metno_sys::h5t::*;
 use hdf5_metno_sys::h5vl::H5VLget_connector_name;
-use hdf5_metno_sys::h5z::{H5Z_FILTER_DEFLATE, H5Z_FILTER_SHUFFLE};
+use hdf5_metno_sys::h5z::{H5Z_FILTER_DEFLATE, H5Z_FILTER_FLETCHER32, H5Z_FILTER_SHUFFLE};
 use parking_lot::ReentrantMutex;
 
 use crate::{ByteOrder, DType, DatasetMetadata, Error, Filter, NumericType};
@@ -578,19 +578,29 @@ unsafe fn filter_pipeline(properties: hid_t, item_size: usize) -> Result<Vec<Fil
             H5Z_FILTER_SHUFFLE if length == 1 && parameters[0] as usize == item_size => {
                 Filter::Shuffle
             }
-            H5Z_FILTER_DEFLATE | H5Z_FILTER_SHUFFLE => {
+            H5Z_FILTER_FLETCHER32 if length == 0 => Filter::Fletcher32,
+            H5Z_FILTER_DEFLATE | H5Z_FILTER_SHUFFLE | H5Z_FILTER_FLETCHER32 => {
                 return Err(Error::Unsupported("filter parameters"))
             }
             id => return Err(Error::UnsupportedFilter(id)),
         };
         filters.push(filter);
     }
-    if !matches!(
-        filters.as_slice(),
-        [] | [Filter::Shuffle]
-            | [Filter::Deflate { .. }]
-            | [Filter::Shuffle, Filter::Deflate { .. }]
-    ) {
+    let mut transforms = filters
+        .iter()
+        .filter(|filter| **filter != Filter::Fletcher32);
+    if filters
+        .iter()
+        .filter(|filter| **filter == Filter::Fletcher32)
+        .count()
+        > 1
+        || !matches!(
+            (transforms.next(), transforms.next()),
+            (None | Some(Filter::Shuffle | Filter::Deflate { .. }), None)
+                | (Some(Filter::Shuffle), Some(Filter::Deflate { .. }))
+        )
+        || transforms.next().is_some()
+    {
         return Err(Error::Unsupported("filter order or repeated filters"));
     }
     Ok(filters)

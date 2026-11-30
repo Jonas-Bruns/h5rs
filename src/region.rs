@@ -44,6 +44,7 @@ pub(crate) struct Selection {
     pub end: [u64; 3],
     pub shape: Vec<u64>,
     pub output: Layout,
+    steps: [isize; 3],
 }
 
 impl Selection {
@@ -75,14 +76,34 @@ impl Selection {
             })
     }
 
-    pub(crate) fn chunk_origins(&self, chunks: [u64; 3]) -> impl Iterator<Item = [u64; 3]> {
-        let first = std::array::from_fn::<_, 3, _>(|axis| self.start[axis] / chunks[axis]);
-        let last = std::array::from_fn::<_, 3, _>(|axis| (self.end[axis] - 1) / chunks[axis]);
-        (first[0]..=last[0]).flat_map(move |z| {
-            (first[1]..=last[1]).flat_map(move |y| {
-                (first[2]..=last[2]).map(move |x| [z * chunks[0], y * chunks[1], x * chunks[2]])
+    pub(crate) fn chunk_origins(&self, chunks: [u64; 3]) -> impl Iterator<Item = [u64; 3]> + '_ {
+        let axis_origins = move |axis: usize| {
+            let width = chunks[axis];
+            let step = self.steps[axis].unsigned_abs() as u64;
+            let first = self.first(axis);
+            let end = self.end[axis];
+            let mut next = first;
+            std::iter::from_fn(move || {
+                if next >= end {
+                    return None;
+                }
+                let origin = next / width * width;
+                let boundary = origin.saturating_add(width);
+                next = first.saturating_add((boundary - first).div_ceil(step).saturating_mul(step));
+                Some(origin)
             })
+        };
+        axis_origins(0).flat_map(move |z| {
+            axis_origins(1).flat_map(move |y| axis_origins(2).map(move |x| [z, y, x]))
         })
+    }
+
+    fn first(&self, axis: usize) -> u64 {
+        let start = self.start[axis];
+        if self.steps[axis] >= 0 || self.end[axis] == start {
+            return start;
+        }
+        start + (self.end[axis] - start - 1) % self.steps[axis].unsigned_abs() as u64
     }
 
     pub(crate) fn new(
@@ -90,11 +111,23 @@ impl Selection {
         extents: &[u64],
         item_size: usize,
     ) -> Result<Self, Error> {
+        Self::strided(ranges, extents, item_size, &[1; 3][..extents.len()])
+    }
+
+    pub(crate) fn strided(
+        ranges: &[Range<u64>],
+        extents: &[u64],
+        item_size: usize,
+        strides: &[isize],
+    ) -> Result<Self, Error> {
         if ranges.len() != extents.len() {
             return Err(Error::SelectionRank {
                 expected: extents.len(),
                 actual: ranges.len(),
             });
+        }
+        if ranges.len() != strides.len() || strides.contains(&0) {
+            return Err(Error::InvalidTransform);
         }
         let mut start = [0; 3];
         let mut end = [1; 3];
@@ -111,10 +144,13 @@ impl Selection {
             let normalized = 3 - extents.len() + axis;
             start[normalized] = range.start;
             end[normalized] = range.end;
-            shape.push(range.end - range.start);
+            shape.push((range.end - range.start).div_ceil(strides[axis].unsigned_abs() as u64));
         }
         let output = Layout::new(&shape, item_size, "output")?;
+        let mut steps = [1; 3];
+        steps[3 - strides.len()..].copy_from_slice(strides);
         Ok(Self {
+            steps,
             start,
             end,
             shape,
@@ -137,6 +173,55 @@ impl Selection {
                 .saturating_add(chunk_shape[axis])
                 .min(self.end[axis])
         });
+        if self.steps != [1; 3] {
+            let indices = |axis: usize| {
+                let step = self.steps[axis].unsigned_abs() as u64;
+                let first = self.first(axis);
+                let lo = begin[axis].saturating_sub(first).div_ceil(step);
+                let hi = end[axis].saturating_sub(first).div_ceil(step);
+                (lo..hi).map(move |i| {
+                    let coord = first + i * step;
+                    let dest = if self.steps[axis] > 0 {
+                        i
+                    } else {
+                        (self.end[axis] - 1 - coord) / step
+                    };
+                    ((coord - origin[axis]) as usize, dest as usize)
+                })
+            };
+            for (sz, dz) in indices(0) {
+                for (sy, dy) in indices(1) {
+                    if self.steps[2] == 1 {
+                        let width = (end[2] - begin[2]) as usize * fill.len();
+                        let src = chunk_layout.offset(
+                            sz,
+                            sy,
+                            (begin[2] - origin[2]) as usize * fill.len(),
+                        );
+                        let dst = self.output.offset(
+                            dz,
+                            dy,
+                            (begin[2] - self.start[2]) as usize * fill.len(),
+                        );
+                        if let Some(data) = data {
+                            output[dst..dst + width].copy_from_slice(&data[src..src + width]);
+                        } else {
+                            for elem in output[dst..dst + width].chunks_exact_mut(fill.len()) {
+                                elem.copy_from_slice(fill);
+                            }
+                        }
+                    } else {
+                        for (sx, dx) in indices(2) {
+                            let src = chunk_layout.offset(sz, sy, sx * fill.len());
+                            let dst = self.output.offset(dz, dy, dx * fill.len());
+                            output[dst..dst + fill.len()]
+                                .copy_from_slice(data.map_or(fill, |d| &d[src..src + fill.len()]));
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Both layouts have been checked for overflow. Differences within an
         // intersection fit their corresponding layout strides.
         let width = (end[2] - begin[2]) as usize * fill.len();
@@ -195,6 +280,47 @@ pub(crate) fn windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_reverse_uses_packed_shape_and_skips_empty_chunks() {
+        let selection = Selection::strided(&[1..32, 0..21], &[32, 21], 2, &[-12, 10]).unwrap();
+        assert_eq!(selection.shape, [3, 3]);
+        assert_eq!(
+            selection.chunk_origins([1, 4, 8]).collect::<Vec<_>>(),
+            vec![
+                [0, 4, 0],
+                [0, 4, 8],
+                [0, 4, 16],
+                [0, 16, 0],
+                [0, 16, 8],
+                [0, 16, 16],
+                [0, 28, 0],
+                [0, 28, 8],
+                [0, 28, 16]
+            ]
+        );
+        let mut output = vec![0; 18];
+        let layout = Layout::new(&[4, 8], 2, "chunk").unwrap();
+        for origin in selection.chunk_origins([1, 4, 8]) {
+            let raw: Vec<_> = (0..4)
+                .flat_map(|y| {
+                    (0..8).flat_map(move |x| {
+                        (((y + origin[1]) * 32 + x + origin[2]) as u16).to_le_bytes()
+                    })
+                })
+                .collect();
+            selection.copy_chunk(origin, [1, 4, 8], layout, Some(&raw), &[0, 0], &mut output);
+        }
+        let expected: Vec<_> = [31, 19, 7]
+            .into_iter()
+            .flat_map(|y| {
+                [0, 10, 20]
+                    .into_iter()
+                    .flat_map(move |x| ((y * 32 + x) as u16).to_le_bytes())
+            })
+            .collect();
+        assert_eq!(output, expected);
+    }
 
     #[test]
     fn checks_size_overflow_and_preserves_empty_shape() {
