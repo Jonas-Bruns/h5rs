@@ -5,6 +5,9 @@ files and S3 objects. The bundled HDF5 C library handles metadata and chunk
 locations. Rust reads stored chunks and contiguous spans by offset. It reverses
 chunk filters and copies the intersecting rows into the output.
 
+[Python quick start](#python) · [S3 viewer configuration](#viewer-apis) ·
+[S3 tuning benchmark](#tune-s3-range-reads)
+
 ## Rust API
 
 ```rust
@@ -43,22 +46,24 @@ network.
 
 On the first nonempty local read, h5rs attempts to build an in-memory index
 of the dataset's allocated chunk addresses. Later reads can resolve those
-addresses without acquiring the HDF5 lock. Indexes are limited to 65,536
-entries per dataset handle and 64 MiB of reserved entry storage per
-process. Local reads use HDF5 coordinate lookups if the index exceeds
-these limits. For S3, prebuilding the in-memory index is opt-in.
+addresses without acquiring the HDF5 lock. Local indexes are limited to
+65,536 entries per dataset handle. Local and S3 indexes share a 64 MiB
+process-wide budget. Local reads use HDF5 coordinate lookups if index
+construction exceeds these limits. For S3, prebuilding the in-memory index
+is opt-in.
 
 For unfiltered local datasets, the reader combines up to four exactly
 adjacent chunks into one read of at most 512 KiB. On S3 it can group up to
 16 chunks and 2 MiB per request, including compressed chunks. Larger
 individual chunks use separate reads. Independent spans can still be
-read in parallel. A combined read covers only requested chunks.
+read in parallel. By default, grouped ranges include zero gap bytes.
 
 Use `open_async`, `dataset_async` and `read_region_async` from any Rust async
 runtime. The futures wait asynchronously for pool admission and results.
-Workers perform blocking file or HTTP I/O. Dropping a future stops waiting,
-and an operation that has already started can keep its worker and admission
-slot until it finishes.
+Local reads and synchronous HTTP reads use the read pool. Async S3 chunk
+reads reserve a slot while waiting for I/O and submit received ranges to the
+decode workers. Dropping a future stops waiting, and a running operation can
+keep its admission slot until it finishes.
 
 `H5File::open_with_limits` controls per-call memory limits. The defaults are
 512 MiB of output and 64 MiB each for a stored or decoded chunk. Requests
@@ -83,8 +88,8 @@ async fn tile(url: &str) -> Result<h5rs::Region, h5rs::Error> {
 Presign a GET whose signed headers allow `Range` and `If-Match` to vary.
 The reader pins the initial strong ETag and object size, sends conditional
 range requests and validates the returned byte ranges. A metadata-only HDF5
-file driver caches up to 1 MiB of range pages per open object. Chunk GETs
-use a shared HTTP connection pool per object. A versioned presigned URL
+file driver caches up to 1 MiB of range pages per open object. Files sharing
+an S3 client can reuse HTTP connections to the same endpoint. A versioned presigned URL
 can select a specific S3 object version. URL signing and credential
 discovery are handled by the caller.
 
@@ -124,7 +129,7 @@ S3 reader keeps checking the object's ETag on data reads.
 | Types | Signed and unsigned 8-, 16-, 32- and 64-bit integers, plus IEEE float32 and float64, with little- and big-endian encodings. |
 | Filters | Shuffle, Deflate (HDF5 gzip), and Fletcher32. Shuffle can precede Deflate, and Fletcher32 can be combined with either or both. Decoding honors each chunk's filter mask and checks Fletcher32 trailers. |
 | Missing chunks | Default and user-defined fill values with allocation or if-set fill timing. |
-| Unsupported layouts and types | Contiguous, compact, virtual, compound, string and variable-length datasets return errors. External links are rejected. |
+| Unsupported layouts and types | Virtual datasets, external dataset storage, compound types, strings and variable-length types. External links are rejected. |
 
 The baseline has been verified on Windows x64 with MSVC. CI is configured for
 Linux, macOS and Windows. Build with stable Rust, CMake and a native C toolchain.
@@ -162,7 +167,7 @@ python -m pip install h5rs
 
 The release builds wheels for CPython 3.10–3.15 on Windows x64, Linux x64
 (glibc 2.28 or newer) and macOS Apple Silicon. Building from source requires
-Rust, CMake and a native C toolchain. For local development, activate a
+Rust, CMake and a native C toolchain. For a development build, activate a
 virtual environment and run the following from the repository root.
 
 ```sh
@@ -179,11 +184,23 @@ tile = file["channel_0"][100:612, 0:512]
 ```
 
 The Python reader accepts one slice per axis and returns a NumPy
-view backed by the Rust output allocation. It releases the Python interpreter
-while opening files, obtaining dataset metadata and reading regions.
+view backed by the Rust output allocation. It releases the GIL while
+opening files, obtaining dataset metadata, reading and decoding regions,
+and releasing file or dataset handles. HDF5 metadata access is serialized
+within the process. The local read-only HDF5 driver can take a shared file lock.
 To open a remote object, use `h5rs.File.open_s3(url, pool)` with a public
 or presigned HTTPS GET URL for your S3-compatible endpoint. Use the same
 dataset and slice API.
+
+On Linux x86-64 compute nodes, the PyPI wheel automatically uses SSE2 to
+undo HDF5 Shuffle for 2-, 4- and 8-byte elements. Its zlib-rs backend selects
+supported CPU features at runtime for GZIP decoding. SIMD applies after the
+chunks arrive from disk or S3. Check the Python platform from the same
+environment used by the job.
+
+```sh
+python -c "import sysconfig; print(sysconfig.get_platform())"
+```
 
 ### S3 client settings and errors (since 0.2.1)
 
@@ -215,14 +232,25 @@ available. `reason` describes the cause without including signed URLs.
 
 ### Viewer APIs
 
+This configuration matches a benchmark starting point for five independent
+channel reads per viewer and three simultaneous viewers. Reuse the pool and
+the open dataset handles across requests.
+
 ```python
-pool = h5rs.ReadPool(threads=8, concurrent_requests=8, max_s3_gets=32)
+import h5rs
+
+pool = h5rs.ReadPool(threads=4, concurrent_requests=15, max_s3_gets=32)
 file = h5rs.File.open_s3(
-    sign_get(), pool, refresh_url=sign_get,
-    prefetch_header=True, preload_chunk_index=True, max_gap_bytes=128 * 1024,
+    url,
+    pool,
+    prefetch_header=True,
+    preload_chunk_index=True,
+    max_range_chunks=128,
+    max_range_bytes=2 * 1024**2,
+    max_gap_bytes=64 * 1024,
 )
 distance = file["distance"][1000:1500]
-channel = file["channel_0"].with_chunk_cache(24 * 1024**2)
+channel = file["channel_0"]
 tile, overview = h5rs.read_many([
     (channel, (slice(1000, 1500), slice(0, 512))),
     (channel, (slice(1500, 2000, 4), slice(0, 512))),
@@ -230,7 +258,8 @@ tile, overview = h5rs.read_many([
 envelope = channel.read_minmax((slice(1000, 1500), slice(0, 512)), block=8)
 ```
 
-`sign_get` supplies a fresh URL for the same object path. The callback can run
+Pass `refresh_url=sign_get` when `sign_get` can supply a fresh URL for the
+same object path. The callback can run
 on a worker thread. Keep it independent of h5rs. When a GET receives HTTP 401
 or 403, reads sharing the handle reuse a refreshed URL and retry once. The
 object size and ETag remain pinned. Credential discovery and URL signing
@@ -239,16 +268,27 @@ when the endpoint supports conditional byte ranges.
 
 `max_s3_gets` enables the async HTTP transport for chunks (the
 `s3-async-io` Cargo feature). The limit is shared by files using the same
-pool. A worker coordinates each batch, and CPU workers decode the results.
+pool. Tokio performs the GETs, and Rayon decodes each completed range.
+Batch coordination runs on the synchronous caller or, for async Rust reads
+and Python `read_many`, in Tokio's blocking pool.
 HDF5 metadata reads and contiguous spans use the synchronous transport.
+Python calls wait for their results with the GIL released during native
+work. In an asynchronous web route, dispatch the synchronous call through
+the web framework's thread pool. On a cluster, size `threads` using the CPUs
+allocated to the job and the number of Python processes sharing those CPUs.
+
 Use `open_s3_many` when opening several URLs together. Chunk index preloading
 occurs when each dataset is opened and falls back to on-demand lookup if the
 RAM budget is reached. Header prefetch and index preloading are independent.
 
 The decoded cache is opt-in and bounded per dataset handle. Clones of a
-cached handle share its entries. Reuse the handle to get cache hits. Range
-grouping limits `max_range_chunks`, `max_range_bytes` and `max_gap_bytes`
-allow extra bytes to be traded for fewer requests. Gaps default to zero.
+cached handle share its entries. For repeated scrolling, try
+`channel = channel.with_chunk_cache(32 * 1024**2)` and reuse that handle.
+Five separate caches at that size can hold up to 160 MiB of decoded buffers.
+Range grouping limits `max_range_chunks`, `max_range_bytes` and
+`max_gap_bytes` allow extra bytes to be traded for fewer requests.
+`max_gap_bytes` counts all unused bytes between chunks in one grouped GET
+and defaults to zero.
 
 Chunked step and reverse slices enumerate only chunks containing selected samples
 and write into the packed result. Contiguous and compact strided reads use the
@@ -293,9 +333,31 @@ The GitHub and PyPI release procedure is in `RELEASE.md` in the repository.
 and p95 time until all five independent reads finish. The sweep covers 1, 2
 and 4 MiB ranges and 8, 16 and 32 concurrent GETs with one or three viewers.
 The benchmark records completed chunk ranges, payload bytes and cumulative filter
-worker time via `ReadPool(..., metrics=True)` and `pool.read_metrics()`. Worker
-time sums concurrent work. The local fixture also counts server-side GETs. For a real endpoint,
+worker time via `ReadPool(..., metrics=True)` and `pool.read_metrics()`.
+`pool.copy_metrics()` reports cumulative output-lock wait and copy times.
+Worker time sums concurrent work. Use `--cache-mib 0 16 32` to compare decoded
+cache budgets per dataset, starting each workload with an empty cache. The
+local fixture also counts server-side GETs. For a real endpoint,
 pass `--config workload.json` and supply the object URLs in environment variables.
+To compare gap budgets at a fixed range size and request limit, run
+`python benches/s3_ranges.py gaps.json --range-mib 2 --gets 32 --gap-kib 0 16 64 128 --viewers 3`.
+The gap budget limits the total unused bytes included in each grouped GET.
+
+With the development build, a local test with three viewers, five channels
+per view and a 10 ms delay per GET produced these results for random jumps.
+Each configuration used a 2 MiB range limit, 32 GET slots, four Rust workers
+and no decoded cache. GET counts and payload sizes cover 72 views each.
+
+| Gap budget | p95 time to all five channels | GETs | Payload |
+| ---: | ---: | ---: | ---: |
+| 0 KiB | 167 ms | 10,283 | 1.77 GiB |
+| 16 KiB | 160 ms | 9,784 | 1.77 GiB |
+| 64 KiB | 102 ms | 4,063 | 1.97 GiB |
+| 128 KiB | 100 ms | 2,376 | 2.03 GiB |
+
+Use the sweep on your own endpoint to account for its latency, available
+bandwidth and the physical chunk layout of your files.
+
 For example, the following configuration describes the generated fixture layout.
 Replace the dataset names, bounds and distance length for your files. Each pair
 in a channel tail specifies a half-open sensor slice. An empty list selects the

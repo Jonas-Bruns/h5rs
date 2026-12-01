@@ -49,12 +49,24 @@ class RangeServer(BaseHTTPRequestHandler):
         if mode == "/bad-metadata" and end > start:
             self.send_error(503)
             return
+        is_chunk = 1 < end - start + 1 < 1024 and start > 128 * 1024
+        if (mode.startswith("/gil-close-") and end > start) or (
+            mode.startswith("/rayon-idle-") and is_chunk
+        ):
+            marker = ROOT / mode.lstrip("/")
+            marker.touch()
+            release = marker.with_suffix(".release")
+            deadline = time.monotonic() + 8
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    self.send_error(504)
+                    return
+                time.sleep(0.01)
         length = end - start + 1
         if mode == "/short":
             length -= 1
         if mode == "/weak":
             etag = "W/" + etag
-        is_chunk = 1 < length < 1024 and start > 128 * 1024
         if is_chunk:
             with LOCK:
                 active += 1

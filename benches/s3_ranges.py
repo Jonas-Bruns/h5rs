@@ -1,7 +1,8 @@
-"""Sweep range size and GET concurrency for independent five-channel viewports."""
+"""Sweep range size, gap budget and GET concurrency for five-channel viewports."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -16,48 +17,66 @@ def fixture_config():
     return [(part, name, tail) for part, name, _, _, tail in CHANNELS]
 
 
-def sweep(urls, channels, rows, tile_rows, frames, get_limits, range_sizes, server):
-    measurements = []
-    for gets in get_limits:
-        for mib in range_sizes:
-            metrics = {"metrics": True} if hasattr(h5rs.ReadPool, "read_metrics") else {}
-            pool = h5rs.ReadPool(8, 16, max_s3_gets=gets, **metrics)
-            files = [h5rs.File.open_s3(url, pool, prefetch_header=True, preload_chunk_index=True,
-                                       max_range_bytes=mib * 2**20, max_range_chunks=128)
-                     for url in urls]
-            handles = [(files[part][name], tail) for part, name, tail in channels]
-            for viewers in (1, 3):
-                with ThreadPoolExecutor(max_workers=viewers) as clients, ThreadPoolExecutor(max_workers=viewers * len(handles)) as workers:
-                    def frame(start):
-                        before = perf_counter()
-                        pending = [workers.submit(ds.__getitem__, (slice(start, start + tile_rows), *tail))
-                                   for ds, tail in handles]
-                        nbytes = sum(future.result().nbytes for future in pending)
-                        return (perf_counter() - before) * 1000, nbytes
+def measure_views(pool, handles, rows, tile_rows, frames, viewers, mode, server):
+    def frame(workers, start):
+        before = perf_counter()
+        pending = [workers.submit(ds.__getitem__, (slice(start, start + tile_rows), *tail))
+                   for ds, tail in handles]
+        output_bytes = sum(future.result().nbytes for future in pending)
+        return (perf_counter() - before) * 1000, output_bytes
 
-                    for mode in ("scroll", "jumps"):
-                        rng = random.Random(42)
-                        samples = []
-                        transferred = 0
-                        if server:
-                            server.reset()
-                        previous = pool.read_metrics() if metrics else None
-                        for n in range(frames):
-                            starts = [((user * rows // 4 + n * max(1, tile_rows // 16)) % (rows - tile_rows + 1))
-                                      if mode == "scroll" else rng.randrange(rows - tile_rows + 1)
-                                      for user in range(viewers)]
-                            for ms, nbytes in clients.map(frame, starts):
-                                samples.append(ms)
-                                transferred += nbytes
-                        record = dict(get_limit=gets, range_mib=mib, viewers=viewers, mode=mode,
-                                      samples=len(samples), p50_ms=float(np.median(samples)),
-                                      p95_ms=float(np.percentile(samples, 95)), output_bytes=transferred)
-                        if previous is not None:
-                            ranges, payload, decode_ns = (end - start for end, start in zip(pool.read_metrics(), previous))
-                            record.update(chunk_ranges=ranges, chunk_range_bytes=payload, filter_worker_ms=decode_ns / 1e6)
-                        if server:
-                            record.update(server.stats)
-                        measurements.append(record)
+    rng = random.Random(42)
+    positions = rows - tile_rows + 1
+    samples = []
+    output_bytes = 0
+    if server:
+        server.reset()
+    previous = pool.read_metrics() if hasattr(pool, "read_metrics") else None
+    copy_before = pool.copy_metrics() if hasattr(pool, "copy_metrics") else None
+    with (ThreadPoolExecutor(max_workers=viewers) as clients,
+          ThreadPoolExecutor(max_workers=viewers * len(handles)) as workers):
+        for index in range(frames):
+            if mode == "scroll":
+                starts = [(user * rows // 4 + index * max(1, tile_rows // 16)) % positions
+                          for user in range(viewers)]
+            else:
+                starts = [rng.randrange(positions) for _ in range(viewers)]
+            for ms, nbytes in clients.map(lambda start: frame(workers, start), starts):
+                samples.append(ms)
+                output_bytes += nbytes
+
+    record = dict(samples=len(samples), p50_ms=float(np.median(samples)),
+                  p95_ms=float(np.percentile(samples, 95)), output_bytes=output_bytes)
+    if previous is not None:
+        ranges, payload, decode_ns = (end - start for end, start in zip(pool.read_metrics(), previous))
+        record.update(chunk_ranges=ranges, chunk_range_bytes=payload, filter_worker_ms=decode_ns / 1e6)
+    if copy_before is not None:
+        wait, copy = (end - start for end, start in zip(pool.copy_metrics(), copy_before))
+        record.update(output_lock_wait_worker_ms=wait / 1e6, output_copy_worker_ms=copy / 1e6)
+    if server:
+        record.update(server.stats)
+    return record
+
+
+def sweep(urls, channels, rows, tile_rows, args, server):
+    measurements = []
+    for gets, mib, gap_kib in product(args.gets, args.range_mib, args.gap_kib):
+        metrics = {"metrics": True} if hasattr(h5rs.ReadPool, "read_metrics") else {}
+        pool = h5rs.ReadPool(args.rust_threads, max(args.viewers) * len(channels),
+                             max_s3_gets=gets, **metrics)
+        files = [h5rs.File.open_s3(url, pool, prefetch_header=True, preload_chunk_index=True,
+                                   max_range_bytes=mib * 2**20, max_range_chunks=128,
+                                   max_gap_bytes=gap_kib * 1024)
+                 for url in urls]
+        handles = [(files[part][name], tail) for part, name, tail in channels]
+        for viewers, cache_mib, mode in product(args.viewers, args.cache_mib, ("scroll", "jumps")):
+            active = [(ds.with_chunk_cache(cache_mib * 2**20), tail)
+                      for ds, tail in handles] if cache_mib else handles
+            measurements.append(dict(
+                get_limit=gets, range_mib=mib, max_gap_kib=gap_kib, viewers=viewers, mode=mode,
+                cache_mib_per_dataset=cache_mib, rust_threads=args.rust_threads,
+                **measure_views(pool, active, rows, tile_rows, args.frames, viewers, mode, server),
+            ))
     return measurements
 
 
@@ -90,9 +109,17 @@ def main():
     parser.add_argument("--frames", type=int, default=20)
     parser.add_argument("--gets", type=int, nargs="+", default=[8, 16, 32])
     parser.add_argument("--range-mib", type=int, nargs="+", default=[1, 2, 4])
+    parser.add_argument("--gap-kib", type=int, nargs="+", default=[0],
+                        help="Maximum total unused KiB per grouped GET")
+    parser.add_argument("--viewers", type=int, nargs="+", default=[1, 3])
+    parser.add_argument("--rust-threads", type=int, default=8)
+    parser.add_argument("--cache-mib", type=int, nargs="+", default=[0], help="Decoded cache MiB per dataset")
+    parser.add_argument("--delay-ms", type=float, default=3, help="Local fixture delay per GET")
     args = parser.parse_args()
-    if args.frames < 1:
-        parser.error("frames must be positive")
+    if min(args.frames, args.rust_threads, *args.gets, *args.range_mib, *args.viewers) < 1:
+        parser.error("frame, thread, GET, range and viewer counts must be positive")
+    if min(*args.cache_mib, *args.gap_kib) < 0 or args.delay_ms < 0:
+        parser.error("cache budget, range gap and delay must be nonnegative")
     if args.compare_tiles:
         results = compare_tiles(args.compare_tiles, args.frames)
         args.output.write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -104,12 +131,12 @@ def main():
             rows, tile_rows = cfg["rows"], cfg["tile_rows"]
             channels = [(part, name, tuple((slice(*axis) if axis else slice(None)) for axis in tail)) for part, name, tail in cfg["channels"]]
         else:
-            source = endpoint(make_files(Path(tmp)), 0.003)
+            source = endpoint(make_files(Path(tmp)), args.delay_ms / 1000)
             rows, tile_rows, channels = ROWS, TILE_ROWS, fixture_config()
         if not 0 < tile_rows <= rows:
             parser.error("frames and tile_rows must be positive and tile_rows <= rows")
         with source as (server, urls):
-            results = sweep(urls, channels, rows, tile_rows, args.frames, args.gets, args.range_mib, server)
+            results = sweep(urls, channels, rows, tile_rows, args, server)
     args.output.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
 

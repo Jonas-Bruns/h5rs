@@ -338,10 +338,24 @@ impl Dataset {
         &self.metadata
     }
 
+    fn uses_async_chunk_io(&self) -> bool {
+        #[cfg(feature = "s3-async-io")]
+        {
+            matches!(self.file.0.raw, RawFile::Remote(_))
+                && matches!(self.handle.storage, metadata::Storage::Chunked)
+                && self.file.0.pool.s3_transport().is_some()
+        }
+        #[cfg(not(feature = "s3-async-io"))]
+        false
+    }
+
     /// Read one half-open, step-1 range per axis.
     pub fn read_region(&self, ranges: &[Range<u64>]) -> Result<Region, Error> {
         let selection = self.selection(ranges)?;
-        self.file.0.pool.run(|| self.read_owned(selection))
+        self.file
+            .0
+            .pool
+            .run(self.uses_async_chunk_io(), || self.read_owned(selection))
     }
 
     /// Read a packed strided region. Negative steps traverse the corresponding
@@ -362,7 +376,9 @@ impl Dataset {
         self.file
             .0
             .pool
-            .submit(move || dataset.read_steps(selection, &steps))
+            .submit_read(self.uses_async_chunk_io(), move || {
+                dataset.read_steps(selection, &steps)
+            })
             .await
     }
 
@@ -378,7 +394,7 @@ impl Dataset {
         cast: bool,
     ) -> Result<Region, Error> {
         let selection = self.strided_selection(ranges, steps)?;
-        self.file.0.pool.run(|| {
+        self.file.0.pool.run(self.uses_async_chunk_io(), || {
             let region = self.read_steps(selection, steps)?;
             if !cast
                 || region.dtype
@@ -391,7 +407,10 @@ impl Dataset {
             }
             let size = Layout::new(&region.shape, 4, "float32 output")?.len;
             check_limit(size, self.file.0.limits.max_output_bytes, "float32 output")?;
-            Ok(transform::f32(region, error::zeroed(size)?))
+            self.file
+                .0
+                .pool
+                .compute(|| Ok(transform::f32(region, error::zeroed(size)?)))
         })
     }
 
@@ -448,14 +467,18 @@ impl Dataset {
         let size = Layout::new(&shape, self.metadata.dtype.size() * 2, "min/max output")?.len;
         check_limit(size, self.file.0.limits.max_output_bytes, "min/max output")?;
         shape.push(2);
-        self.file.0.pool.run(|| {
+        self.file.0.pool.run(self.uses_async_chunk_io(), || {
             let input = self.read_owned(selection)?;
             let output = Region {
                 shape,
                 dtype: input.dtype,
                 bytes: error::zeroed(size)?,
             };
-            Ok(transform::min_max(input, axis, block, output))
+            Ok(self
+                .file
+                .0
+                .pool
+                .compute(|| transform::min_max(input, axis, block, output)))
         })
     }
 
@@ -493,7 +516,7 @@ impl Dataset {
             });
         }
 
-        self.file.0.pool.run(|| {
+        self.file.0.pool.run(self.uses_async_chunk_io(), || {
             let leading = 3 - shape.len();
             let alignment = region::padded(&self.metadata.chunks, 1);
             let extents = region::padded(&source.shape, 1);
@@ -532,19 +555,24 @@ impl Dataset {
                         let offset = std::array::from_fn(|index| {
                             selection.start[index] - source.start[index]
                         });
-                        reducer.accumulate(
-                            &mut sums,
-                            data,
-                            self.metadata.dtype,
-                            region::padded(&selection.shape, 1).map(|size| size as usize),
-                            offset,
-                        );
+                        self.file.0.pool.compute(|| {
+                            reducer.accumulate(
+                                &mut sums,
+                                data,
+                                self.metadata.dtype,
+                                region::padded(&selection.shape, 1).map(|size| size as usize),
+                                offset,
+                            )
+                        });
                     }
                 }
             }
             drop(scratch);
             let mut bytes = error::zeroed(layout.len)?;
-            reducer.finish(sums, &mut bytes, axis_len);
+            self.file
+                .0
+                .pool
+                .compute(|| reducer.finish(sums, &mut bytes, axis_len));
             Ok(Region {
                 shape,
                 dtype,
@@ -563,7 +591,9 @@ impl Dataset {
         self.file
             .0
             .pool
-            .submit(move || dataset.read_owned(selection))
+            .submit_read(self.uses_async_chunk_io(), move || {
+                dataset.read_owned(selection)
+            })
             .await
     }
 
@@ -587,10 +617,9 @@ impl Dataset {
                 actual: output.len(),
             });
         }
-        self.file
-            .0
-            .pool
-            .run(|| self.read_selection(&selection, output))
+        self.file.0.pool.run(self.uses_async_chunk_io(), || {
+            self.read_selection(&selection, output)
+        })
     }
 
     fn selection(&self, ranges: &[Range<u64>]) -> Result<Selection, Error> {
@@ -834,7 +863,10 @@ impl Dataset {
         self.visit_spans(&spans, |span, bytes| {
             let process = |job: &ChunkJob| {
                 let data = self.decode_chunk(job, Cow::Borrowed(span.chunk_bytes(job, &bytes)))?;
-                copy.lock()(job, Some(&data));
+                self.file
+                    .0
+                    .pool
+                    .copy_with_lock(&copy, |copy| copy(job, Some(&data)));
                 if self.cache.is_some() {
                     self.cache_chunk(job.origin, data.into_owned());
                 }
@@ -865,7 +897,9 @@ impl Dataset {
             (&self.file.0.raw, self.file.0.pool.s3_transport())
         {
             let ranges = spans.iter().map(|span| (span.offset, span.len)).collect();
-            return transport.read_each(object, ranges, |i, bytes| completed(&spans[i], bytes));
+            return transport.read_each(self.file.0.pool.workers(), object, ranges, |i, bytes| {
+                completed(&spans[i], bytes)
+            });
         }
         spans.par_iter().try_for_each(|span| {
             let mut bytes = error::zeroed(span.len)?;

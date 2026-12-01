@@ -143,13 +143,17 @@ impl Transport {
         }))
     }
 
+    pub(crate) fn spawn_coordinator(&self, job: impl FnOnce() + Send + 'static) {
+        self.runtime.spawn_blocking(job);
+    }
+
     pub(crate) fn read_each(
         self: &Arc<Self>,
+        workers: &rayon::ThreadPool,
         object: &Arc<Object>,
         ranges: Vec<(u64, usize)>,
         consume: impl Fn(usize, Vec<u8>) -> Result<(), Error> + Sync,
     ) -> Result<(), Error> {
-        use rayon::prelude::*;
         let expected = ranges.len();
         if expected == 0 {
             return Ok(());
@@ -164,17 +168,32 @@ impl Transport {
                 let _ = send.send(Err(error));
             }
         });
-        let result: Result<usize, Error> = receive
-            .into_iter()
-            .par_bridge()
-            .map(|message| {
+        let error = parking_lot::Mutex::new(None);
+        // The scope body stays on the coordinator. Only completed ranges
+        // enter Rayon, so idle network requests occupy no decode workers.
+        let received: Result<usize, Error> = workers.in_place_scope_fifo(|scope| {
+            let mut count = 0;
+            for message in receive {
+                if error.lock().is_some() {
+                    task.abort();
+                    break;
+                }
                 let (index, bytes) = message?;
-                consume(index, bytes)?;
-                Ok(1usize)
-            })
-            .try_reduce(|| 0, |a, b| Ok(a + b));
-        task.abort();
-        if result? != expected {
+                count += 1;
+                let (consume, error) = (&consume, &error);
+                scope.spawn_fifo(move |_| {
+                    if let Err(failure) = consume(index, bytes) {
+                        error.lock().get_or_insert(failure);
+                    }
+                });
+            }
+            Ok(count)
+        });
+        let count = received?;
+        if let Some(failure) = error.into_inner() {
+            return Err(failure);
+        }
+        if count != expected {
             return Err(Error::WorkerTerminated);
         }
         Ok(())

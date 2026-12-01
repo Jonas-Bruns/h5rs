@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "h5rs"
-version = "0.2.2"
+version = "0.2.3"
 description = "Parallel, read-only access to numeric HDF5 datasets on disk and S3"
 requires-python = ">=3.10,<3.16"
 dependencies = ["numpy>=1.24"]

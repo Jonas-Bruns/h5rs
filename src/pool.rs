@@ -25,6 +25,8 @@ struct Counters {
     ranges: AtomicU64,
     bytes: AtomicU64,
     decode_ns: AtomicU64,
+    copy_wait_ns: AtomicU64,
+    copy_ns: AtomicU64,
 }
 
 impl ReadPool {
@@ -99,6 +101,39 @@ impl ReadPool {
         })
     }
 
+    /// Cumulative nanoseconds waiting for grouped output locks and copying into them.
+    pub fn copy_metrics(&self) -> (u64, u64) {
+        self.0.metrics.get().map_or((0, 0), |m| {
+            (
+                m.copy_wait_ns.load(Ordering::Relaxed),
+                m.copy_ns.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    pub(crate) fn copy_with_lock<T>(
+        &self,
+        output: &parking_lot::Mutex<T>,
+        copy: impl FnOnce(&mut T),
+    ) {
+        let Some(m) = self.0.metrics.get() else {
+            copy(&mut output.lock());
+            return;
+        };
+        let before_lock = Instant::now();
+        let mut output = output.lock();
+        let acquired = Instant::now();
+        copy(&mut output);
+        drop(output);
+        let done = Instant::now();
+        m.copy_wait_ns.fetch_add(
+            (acquired - before_lock).as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+        m.copy_ns
+            .fetch_add((done - acquired).as_nanos() as u64, Ordering::Relaxed);
+    }
+
     #[cfg(feature = "s3")]
     pub(crate) fn record_range(&self, len: usize) {
         if let Some(m) = self.0.metrics.get() {
@@ -124,14 +159,36 @@ impl ReadPool {
 
     pub(crate) fn run<T: Send>(
         &self,
+        remote_io: bool,
         read: impl FnOnce() -> Result<T, Error> + Send,
     ) -> Result<T, Error> {
         let _permit = self.0.permits.acquire_blocking();
-        self.0.workers.install(read)
+        if remote_io {
+            read()
+        } else {
+            self.compute(read)
+        }
+    }
+
+    pub(crate) fn compute<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        self.0.workers.install(work)
+    }
+
+    #[cfg(feature = "s3-async-io")]
+    pub(crate) fn workers(&self) -> &ThreadPool {
+        &self.0.workers
     }
 
     pub(crate) async fn submit<T: Send + 'static>(
         &self,
+        read: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.submit_read(false, read).await
+    }
+
+    pub(crate) async fn submit_read<T: Send + 'static>(
+        &self,
+        remote_io: bool,
         read: impl FnOnce() -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let permit = self.0.permits.acquire_arc().await;
@@ -139,14 +196,24 @@ impl ReadPool {
         // Keep the slot with the worker until completion, then with any result
         // still queued for the caller. Dropping the future releases a queued
         // result, while already-running work keeps its slot.
-        self.0.workers.spawn(move || {
+        let job = move || {
             if !send.is_canceled() {
                 // Rayon aborts on unhandled panics in detached jobs. The waiter
                 // receives WorkerTerminated if an unexpected panic unwinds here.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
                 let _ = send.send((result.unwrap_or(Err(Error::WorkerTerminated)), permit));
             }
-        });
+        };
+        #[cfg(not(feature = "s3-async-io"))]
+        debug_assert!(!remote_io);
+        #[cfg(feature = "s3-async-io")]
+        if let Some(transport) = self.s3_transport().filter(|_| remote_io) {
+            transport.spawn_coordinator(job);
+        } else {
+            self.0.workers.spawn(job);
+        }
+        #[cfg(not(feature = "s3-async-io"))]
+        self.0.workers.spawn(job);
         let (result, _permit) = receive.await.map_err(|_| Error::WorkerTerminated)?;
         result
     }

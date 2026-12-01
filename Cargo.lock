@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "h5rs"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-lock",
  "cc",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "h5rs-python"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "h5rs",
  "numpy",

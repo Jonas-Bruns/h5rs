@@ -37,7 +37,8 @@ pub async fn read_many(requests: Vec<Request>) -> Result<Vec<Region>, Error> {
     }
     let pending = groups.into_iter().map(|mut group| async move {
         let pool = group[0].1.file.0.pool.clone();
-        pool.submit(move || {
+        let remote_io = group[0].1.uses_async_chunk_io();
+        pool.submit_read(remote_io, move || {
             if group.len() == 1 {
                 let (i, ds, sel, steps) = group.pop().unwrap();
                 return Ok(vec![(i, ds.read_steps(sel, &steps)?)]);
@@ -73,14 +74,16 @@ struct Output {
 #[cfg(feature = "s3")]
 impl Output {
     fn copy(&self, origin: [u64; 3], data: Option<&[u8]>) {
-        self.selection.copy_chunk(
-            origin,
-            region::padded(&self.ds.metadata.chunks, 1),
-            self.ds.chunk,
-            data,
-            &self.ds.metadata.fill_value,
-            &mut self.bytes.lock(),
-        );
+        self.ds.file.0.pool.copy_with_lock(&self.bytes, |bytes| {
+            self.selection.copy_chunk(
+                origin,
+                region::padded(&self.ds.metadata.chunks, 1),
+                self.ds.chunk,
+                data,
+                &self.ds.metadata.fill_value,
+                bytes,
+            );
+        });
     }
 }
 

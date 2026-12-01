@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -81,10 +81,43 @@ impl PythonPool {
     fn read_metrics(&self) -> (u64, u64, u64) {
         self.0.metrics()
     }
+
+    /// Cumulative grouped output-lock wait and copy time, both in nanoseconds.
+    fn copy_metrics(&self) -> (u64, u64) {
+        self.0.copy_metrics()
+    }
+}
+
+struct PythonHandle<T: Send>(Option<T>);
+
+impl<T: Send> Deref for PythonHandle<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("live Python handle")
+    }
+}
+
+impl<T: Send> Drop for PythonHandle<T> {
+    fn drop(&mut self) {
+        // Closing the last HDF5 handle can wait behind a metadata read whose
+        // HTTP peer or URL refresh callback needs to run Python.
+        // If Python cannot attach during shutdown, the field drops normally.
+        Python::try_attach(|py| {
+            let handle = self.0.take();
+            py.detach(move || drop(handle));
+        });
+    }
 }
 
 #[pyclass(name = "File", module = "h5rs", frozen)]
-struct PythonFile(H5File);
+struct PythonFile(PythonHandle<H5File>);
+
+impl From<H5File> for PythonFile {
+    fn from(file: H5File) -> Self {
+        Self(PythonHandle(Some(file)))
+    }
+}
 
 #[pymethods]
 impl PythonFile {
@@ -96,7 +129,7 @@ impl PythonFile {
             Some(pool) => H5File::open_with_pool(path, Limits::default(), pool),
             None => H5File::open(path),
         })
-        .map(Self)
+        .map(Self::from)
         .map_err(python_error)
     }
 
@@ -150,31 +183,37 @@ impl PythonFile {
             }
             open_remote(url, pool, options)
         })
-        .map(Self)
+        .map(Self::from)
         .map_err(python_error)
     }
 
     /// Open an S3 dataset and build its chunk index in RAM.
     fn dataset_with_s3_index(&self, py: Python<'_>, name: &str) -> PyResult<PythonDataset> {
         py.detach(|| self.0.dataset_with_s3_index(name))
-            .map(PythonDataset)
+            .map(PythonDataset::from)
             .map_err(python_error)
     }
 
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<PythonDataset> {
         py.detach(|| self.0.dataset(name))
-            .map(PythonDataset)
+            .map(PythonDataset::from)
             .map_err(python_error)
     }
 }
 
 #[pyclass(name = "Dataset", module = "h5rs", frozen)]
-struct PythonDataset(h5rs_core::Dataset);
+struct PythonDataset(PythonHandle<h5rs_core::Dataset>);
+
+impl From<h5rs_core::Dataset> for PythonDataset {
+    fn from(dataset: h5rs_core::Dataset) -> Self {
+        Self(PythonHandle(Some(dataset)))
+    }
+}
 
 #[pymethods]
 impl PythonDataset {
     fn with_chunk_cache(&self, capacity_bytes: usize) -> Self {
-        Self(self.0.clone().with_chunk_cache(capacity_bytes))
+        Self::from(self.0.clone().with_chunk_cache(capacity_bytes))
     }
 
     #[getter]
@@ -291,12 +330,13 @@ fn open_s3_many(
     options.client = client.map(|client| client.0.clone());
     py.detach(|| {
         urls.par_iter()
-            .map(|url| open_remote(url, pool.clone(), options.clone()).map(PythonFile))
+            .map(|url| open_remote(url, pool.clone(), options.clone()))
             .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
     })
-    .into_iter()
-    .map(|file| file.map_err(python_error))
-    .collect()
+    .map(|files| files.into_iter().map(PythonFile::from).collect())
+    .map_err(python_error)
 }
 
 type BatchRequest = (Py<PythonDataset>, Py<PyAny>);
@@ -308,16 +348,17 @@ fn read_many<'py>(
     py: Python<'py>,
     requests: Vec<BatchRequest>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let requests = requests
-        .into_iter()
+    let reads = requests
+        .iter()
         .map(|(dataset, selection)| {
-            let dataset = dataset.borrow(py).0.clone();
+            let dataset = dataset.borrow(py);
+            let dataset = &*dataset.0;
             let parsed = parse_selection(selection.bind(py), &dataset.metadata().shape)?;
-            Ok((dataset, parsed.0, parsed.1))
+            Ok((dataset.clone(), parsed.0, parsed.1))
         })
         .collect::<PyResult<Vec<_>>>()?;
     let results = py
-        .detach(|| pollster::block_on(h5rs_core::read_many(requests)))
+        .detach(|| pollster::block_on(h5rs_core::read_many(reads)))
         .map_err(python_error)?;
     results
         .into_iter()

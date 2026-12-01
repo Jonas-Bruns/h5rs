@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 
 import numpy as np
@@ -81,6 +82,70 @@ def write_fixture(path, array_2d, array_3d):
         file.create_dataset("nan", data=np.array([1, np.nan, 5, 7, 9], dtype=">f4"), chunks=(2,))
 
 
+def check_handle_close_releases_gil(h5rs, root, port, fixture):
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        for kind in ("file", "dataset"):
+            handle = h5rs.File(fixture)
+            if kind == "dataset":
+                handle = handle["distance"]
+            marker = root / f"gil-close-{kind}"
+            closing = Event()
+
+            def finish_metadata_response():
+                assert closing.wait(5)
+                # Let the main thread enter the contended native close first.
+                time.sleep(0.1)
+                marker.with_suffix(".release").touch()
+
+            opening = executor.submit(
+                h5rs.File.open_s3, f"http://127.0.0.1:{port}/{marker.name}",
+                request_timeout=3,
+            )
+            deadline = time.monotonic() + 5
+            while not marker.exists():
+                assert time.monotonic() < deadline, "remote metadata GET did not start"
+                time.sleep(0.01)
+            release = executor.submit(finish_metadata_response)
+            closing.set()
+            del handle
+            release.result(timeout=5)
+            remote = opening.result(timeout=5)
+            assert remote["distance"].shape == (48,)
+
+
+def check_s3_wait_keeps_decode_worker_free(h5rs, root, port, fixture, expected):
+    pool = h5rs.ReadPool(1, 2, max_s3_gets=2)
+    local = h5rs.File(fixture, pool)["channel_2d"]
+    selection = (slice(0, 8), slice(0, 8))
+    np.testing.assert_array_equal(local[selection], expected[selection])
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        for mode in ("single", "batch"):
+            marker = root / f"rayon-idle-{mode}"
+            ds = h5rs.File.open_s3(
+                f"http://127.0.0.1:{port}/{marker.name}", pool,
+                preload_chunk_index=True, max_range_chunks=1, request_timeout=5,
+            )["channel_2d"]
+            if mode == "single":
+                pending = executor.submit(ds.__getitem__, selection)
+            else:
+                pending = executor.submit(h5rs.read_many, [(ds, selection), (ds, selection)])
+            deadline = time.monotonic() + 5
+            while not marker.exists():
+                assert time.monotonic() < deadline, "remote chunk GET did not start"
+                time.sleep(0.01)
+            try:
+                np.testing.assert_array_equal(local[selection], expected[selection])
+                assert not pending.done(), "S3 stalled the only decode worker"
+            finally:
+                marker.with_suffix(".release").touch()
+            result = pending.result(timeout=5)
+            if mode == "batch":
+                for tile in result:
+                    np.testing.assert_array_equal(tile, expected[selection])
+            else:
+                np.testing.assert_array_equal(result, expected[selection])
+
+
 def main(existing_fixture=None):
     import h5rs
 
@@ -132,6 +197,8 @@ def main(existing_fixture=None):
                 np.testing.assert_array_equal(results[0], array_2d[:1, :1])
                 np.testing.assert_array_equal(results[1], array_3d[:1, :1, :1])
                 assert measured.read_metrics()[0] - start == 1
+                check_handle_close_releases_gil(h5rs, root, port, fixture)
+                check_s3_wait_keeps_decode_worker_free(h5rs, root, port, fixture, array_2d)
             finally:
                 server.terminate()
     print("Installed h5rs passed local and S3-style reads")
